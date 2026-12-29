@@ -48,7 +48,40 @@ dashboard or dataset editor.
   from the loaded-dataset header.
 - Provides an **Infra** mode for storage internals and a data-only **User** mode
   with streaming, read-only SQL over the selected snapshot.
+- Opens a single Lance dataset, a folder containing multiple Lance datasets
+  (with or without `.lance` suffixes), or several dataset locations together in
+  one multi-dataset workspace with auto-registered SQL tables and an interactive
+  ER relations graph.
 - Exposes no mutation endpoints and is designed to run with read-only storage.
+
+### Multi-dataset workspaces & Lance pack folders
+
+Point the connector at a directory containing multiple Lance datasets (for
+example the checked-in `testdata/sample_pack` fixture, which mixes `.lance`
+directories with suffix-free datasets and non-Lance files like
+`_COMMITTED.json`), or paste multiple dataset locations at once. Lance Inspector
+expands the folder, lets you review table aliases and branches, and opens all
+selected datasets together in a single workspace.
+
+![Pack review modal showing four datasets expanded from testdata/sample_pack](docs/images/pack-review.png)
+
+All opened datasets appear as tabs in the workspace bar and are automatically
+registered as queryable SQL tables across the session:
+
+![Multi-dataset workspace bar and auto-registered SQL tables for testdata/sample_pack](docs/images/pack-workspace-multimodal.png)
+
+Select **Relations** in the workspace bar (or **Pack relations** in Infra mode)
+to inspect an interactive ER graph of all tables, their schemas, Lance indices,
+Blob V2 columns, and detected join links (from schema metadata such as
+`foreign_key` / `hark:fk` / `references` as well as matching scalar and list
+identifier columns):
+
+![Pack relations ER graph and suggested cross-table join links](docs/images/pack-relations-er.png)
+
+Select **Run JOIN SQL** on any suggested link to execute a read-only cross-table
+DataFusion `JOIN` immediately:
+
+![Cross-table JOIN SQL query and streaming results across workspace datasets](docs/images/pack-cross-table-join-sql.png)
 
 ### Multimodal row inspection
 
@@ -349,8 +382,9 @@ kubectl port-forward service/lance-inspector 8080:80
 
 ## API
 
+- `POST /api/dataset/resolve` — resolve one or more dataset URIs or pack folders (expanding immediate child directories that are Lance datasets, with or without `.lance` suffixes) into discovered catalogs and SQL aliases
 - `POST /api/dataset/references` — discover branches, versions, and tags, returning an opaque `discovery_id`
-- `POST /api/dataset/connect` — select a snapshot through its `discovery_id`, reusing the opened dataset and returning an opaque `connection_id`
+- `POST /api/dataset/connect` — select a snapshot through its `discovery_id` (optionally pinning sibling `workspace_tables` for cross-table SQL), reusing the opened dataset and returning an opaque `connection_id`
 - `GET /api/dataset?connection_id=...` — schema, active manifest, fragments, branches, deletions
 - `POST /api/sql/start?connection_id=...` — execute read-only SQL once and create a cursor
 - `GET /api/sql/:cursor_id/page?connection_id=...&sequence=...` — retrieve an idempotent 20-row page

@@ -70,6 +70,36 @@ export type ReferenceCatalog = {
       tags: string[]
     }[]
   }[]
+  tags?: {
+    name: string
+    branch: string
+    version: number
+  }[]
+}
+
+export type ResolvedDatasetEntry = {
+  name: string
+  uri: string
+  catalog: ReferenceCatalog
+}
+
+export type ResolveResponse = {
+  datasets: ResolvedDatasetEntry[]
+  expanded_folders: string[]
+}
+
+export type WorkspaceTableRef = {
+  name: string
+  discovery_id?: string
+  reference?: string
+  source_connection_id?: string
+}
+
+export type WorkspaceDataset = {
+  id: string
+  name: string
+  catalog?: ReferenceCatalog
+  connection: ConnectedDataset
 }
 
 export type FileEntry = {
@@ -123,4 +153,8 @@ export type TransactionInfo = {
   operation: Record<string, unknown>
 }
 
-export type Selection = { type: 'overview' } | { type: 'sql' } | { type: 'file'; file: FileEntry }
+export type Selection =
+  | { type: 'overview' }
+  | { type: 'sql' }
+  | { type: 'relations' }
+  | { type: 'file'; file: FileEntry }

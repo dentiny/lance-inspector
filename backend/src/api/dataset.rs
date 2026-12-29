@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use arrow_schema::Schema as ArrowSchema;
@@ -11,17 +11,20 @@ use lance::{
     Dataset,
     dataset::{fragment::FileFragment, refs::BranchContents},
     index::DatasetIndexExt,
+    io::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry},
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::models::{
     BranchHistory, ConnectResponse, DataFileView, DatasetInfo, DeletionView, FragmentView,
-    IndexView, ManifestView, ReferenceCatalog, SchemaField, TagView, VersionView,
+    IndexView, ManifestView, ReferenceCatalog, ResolveResponse, ResolvedDatasetEntry, SchemaField,
+    TagView, VersionView,
 };
 
 use super::{
     error::ApiError,
+    namespace,
     schema::is_blob_field,
     state::{AppState, ConnectionQuery, DiscoveryEntry, SessionEntry, connected, discovered},
 };
@@ -30,6 +33,8 @@ use super::{
 const MAX_DELETION_OFFSETS: usize = 2_000;
 // Bound storage fan-out while overlapping independent metadata reads.
 const METADATA_LOAD_CONCURRENCY: usize = 16;
+// Bound immediate child directories probed when expanding a pack folder.
+const MAX_FOLDER_CANDIDATES: usize = 64;
 
 pub(crate) async fn dataset_info(
     State(state): State<Arc<AppState>>,
@@ -40,14 +45,32 @@ pub(crate) async fn dataset_info(
 }
 
 #[derive(Debug, Deserialize)]
+struct WorkspaceTableRef {
+    name: String,
+    #[serde(default)]
+    discovery_id: Option<Uuid>,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    source_connection_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct ConnectRequest {
     discovery_id: Uuid,
     reference: Option<String>,
+    #[serde(default)]
+    workspace_tables: Vec<WorkspaceTableRef>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DiscoverRequest {
     uri: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ResolveRequest {
+    uris: Vec<String>,
 }
 
 pub(crate) async fn discover_dataset(
@@ -62,6 +85,93 @@ async fn discover(state: &AppState, request: DiscoverRequest) -> Result<Referenc
     if uri.is_empty() {
         bail!("dataset location cannot be empty");
     }
+    open_and_discover(state, uri).await
+}
+
+pub(crate) async fn resolve_datasets(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ResolveRequest>,
+) -> Result<Json<ResolveResponse>, ApiError> {
+    Ok(Json(resolve(&state, request).await?))
+}
+
+async fn resolve(state: &AppState, request: ResolveRequest) -> Result<ResolveResponse> {
+    let mut uris = Vec::new();
+    let mut seen_inputs = HashSet::new();
+    for raw in request.uris {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && seen_inputs.insert(trimmed.clone()) {
+            uris.push(trimmed);
+        }
+    }
+    if uris.is_empty() {
+        bail!("at least one dataset or folder location is required");
+    }
+
+    let mut discovered_entries: Vec<(String, ReferenceCatalog)> = Vec::new();
+    let mut expanded_folders = Vec::new();
+    let mut seen_resolved = HashSet::new();
+
+    for raw_uri in uris {
+        let (entries, was_folder) = resolve_one_uri(state, &raw_uri).await?;
+        if was_folder {
+            expanded_folders.push(raw_uri);
+        }
+        for (resolved_uri, catalog) in entries {
+            if seen_resolved.insert(resolved_uri.clone()) {
+                discovered_entries.push((resolved_uri, catalog));
+            }
+        }
+    }
+
+    let mut used_names = HashSet::new();
+    let datasets = discovered_entries
+        .into_iter()
+        .map(|(uri, catalog)| {
+            let name = derive_table_alias(&uri, &mut used_names);
+            ResolvedDatasetEntry { name, uri, catalog }
+        })
+        .collect();
+
+    Ok(ResolveResponse {
+        datasets,
+        expanded_folders,
+    })
+}
+
+async fn resolve_one_uri(
+    state: &AppState,
+    raw_uri: &str,
+) -> Result<(Vec<(String, ReferenceCatalog)>, bool)> {
+    match open_and_discover(state, raw_uri).await {
+        Ok(catalog) => Ok((vec![(raw_uri.to_string(), catalog)], false)),
+        Err(direct_error) => {
+            let children = list_immediate_subdirs(raw_uri).await.unwrap_or_default();
+            let child_results = stream::iter(children)
+                .map(|child_name| {
+                    let child_uri = join_uri(raw_uri, &child_name);
+                    async move {
+                        open_and_discover(state, &child_uri)
+                            .await
+                            .ok()
+                            .map(|catalog| (child_uri, catalog))
+                    }
+                })
+                .buffered(METADATA_LOAD_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            let opened: Vec<_> = child_results.into_iter().flatten().collect();
+            if opened.is_empty() {
+                return Err(direct_error.context(format!(
+                    "failed to open {raw_uri} as a Lance dataset or folder containing Lance datasets"
+                )));
+            }
+            Ok((opened, true))
+        }
+    }
+}
+
+async fn open_and_discover(state: &AppState, uri: &str) -> Result<ReferenceCatalog> {
     let root = Arc::new(
         Dataset::open(uri)
             .await
@@ -103,6 +213,89 @@ async fn discover(state: &AppState, request: DiscoverRequest) -> Result<Referenc
         branches,
         tags,
     })
+}
+
+async fn list_immediate_subdirs(uri: &str) -> Result<Vec<String>> {
+    if !uri.contains("://") {
+        let mut entries = tokio::fs::read_dir(Path::new(uri)).await?;
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if entry
+                .file_type()
+                .await
+                .is_ok_and(|file_type| file_type.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+                && !name.is_empty()
+            {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        names.truncate(MAX_FOLDER_CANDIDATES);
+        return Ok(names);
+    }
+
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let params = ObjectStoreParams::default();
+    let (store, base_path) = ObjectStore::from_uri_and_params(registry, uri, &params).await?;
+    let list = store.list_with_delimiter(Some(&base_path)).await?;
+    let mut names: Vec<String> = list
+        .common_prefixes
+        .into_iter()
+        .filter_map(|prefix| prefix.filename().map(ToOwned::to_owned))
+        .collect();
+    names.sort();
+    names.truncate(MAX_FOLDER_CANDIDATES);
+    Ok(names)
+}
+
+fn join_uri(base: &str, child: &str) -> String {
+    let trimmed_base = base.trim_end_matches('/');
+    let trimmed_child = child.trim_matches('/');
+    format!("{trimmed_base}/{trimmed_child}")
+}
+
+fn derive_table_alias(uri: &str, used: &mut HashSet<String>) -> String {
+    let trimmed = uri.trim().trim_end_matches('/');
+    let raw_segment = trimmed.rsplit('/').next().unwrap_or("table");
+    let stem = raw_segment.strip_suffix(".lance").unwrap_or(raw_segment);
+
+    let mut base = String::with_capacity(stem.len());
+    for ch in stem.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' {
+            base.push(lower);
+        } else {
+            base.push('_');
+        }
+    }
+    let base = base.trim_matches('_').to_string();
+    let mut base = if base.is_empty() {
+        "table".to_string()
+    } else if !matches!(base.chars().next(), Some(c) if c.is_ascii_lowercase() || c == '_') {
+        format!("t_{base}")
+    } else {
+        base
+    };
+    if base == "dataset" {
+        base = "dataset_table".to_string();
+    }
+    base.truncate(63);
+
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let suffix_str = format!("_{suffix}");
+        let max_prefix = 63usize.saturating_sub(suffix_str.len());
+        let mut candidate = base.chars().take(max_prefix).collect::<String>();
+        candidate.push_str(&suffix_str);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 async fn load_branch_history(
@@ -164,6 +357,39 @@ async fn connect(state: &AppState, request: ConnectRequest) -> Result<ConnectRes
     let dataset = resolve_reference(root, reference).await?;
     let dataset_info = Arc::new(build_dataset_info(&dataset, &uri, reference).await?);
     let connection = state.connected_dataset(dataset, dataset_info.clone());
+
+    for sibling in request.workspace_tables {
+        if let Some(source_connection_id) = sibling.source_connection_id {
+            if let Ok(sibling_conn) = connected(state, source_connection_id) {
+                let _ = namespace::register_pinned_source(
+                    &connection.sql_tables,
+                    sibling.name,
+                    sibling_conn.info.uri.clone(),
+                    sibling_conn.dataset,
+                )
+                .await;
+            }
+        } else if let Some(sibling_discovery_id) = sibling.discovery_id
+            && let Ok((sibling_root, sibling_uri)) = discovered(state, sibling_discovery_id)
+        {
+            let sib_ref = sibling
+                .reference
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("main");
+            if let Ok(sibling_ds) = resolve_reference(sibling_root, sib_ref).await {
+                let _ = namespace::register_pinned_source(
+                    &connection.sql_tables,
+                    sibling.name,
+                    sibling_uri,
+                    sibling_ds,
+                )
+                .await;
+            }
+        }
+    }
+
     let connection_id = Uuid::new_v4();
     state
         .connections
@@ -454,6 +680,7 @@ mod tests {
             ConnectRequest {
                 discovery_id: catalog.discovery_id,
                 reference: Some("main".to_string()),
+                workspace_tables: vec![],
             },
         )
         .await
@@ -540,5 +767,185 @@ mod tests {
             assert!(!branch.versions.is_empty());
             assert!(branch.versions.iter().all(|entry| entry.tags.is_empty()));
         }
+    }
+
+    async fn write_id_table(path: &Path, col_name: &str, values: &[i32]) {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            col_name,
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(
+                values.iter().copied(),
+            ))],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        Dataset::write(reader, path.to_str().unwrap(), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolves_single_dataset_without_lance_suffix_and_pack_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_root = dir.path();
+
+        // Mix datasets with and without .lance suffix, plus non-Lance dir and JSON manifest.
+        let slices_path = pack_root.join("sample_slices");
+        let media_path = pack_root.join("multimodal_media.lance");
+        let non_lance_dir = pack_root.join("heads");
+        std::fs::create_dir_all(&non_lance_dir).unwrap();
+        std::fs::write(pack_root.join("_COMMITTED.json"), "{}").unwrap();
+
+        write_id_table(&slices_path, "media_id", &[1, 2, 3]).await;
+        write_id_table(&media_path, "media_id", &[2, 3, 4]).await;
+
+        let state = AppState::new();
+
+        // 1. Direct open on a dataset WITHOUT .lance suffix succeeds without folder expansion.
+        let slices_str = slices_path.to_str().unwrap();
+        let (single, was_folder) = resolve_one_uri(&state, slices_str).await.unwrap();
+        assert!(!was_folder);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].0, slices_str);
+
+        // 2. Folder expansion discovers both datasets regardless of suffix and skips non-Lance entries.
+        let root_str = pack_root.to_str().unwrap();
+        let (expanded, was_folder) = resolve_one_uri(&state, root_str).await.unwrap();
+        assert!(was_folder);
+        assert_eq!(expanded.len(), 2);
+
+        let mut used = HashSet::new();
+        let aliases: Vec<_> = expanded
+            .iter()
+            .map(|(uri, _)| derive_table_alias(uri, &mut used))
+            .collect();
+        assert_eq!(aliases, vec!["multimodal_media", "sample_slices"]);
+
+        // 3. Connecting one dataset with sibling workspace_tables makes the other naturally SQL-queryable.
+        let media_disc_id = expanded[0].1.discovery_id;
+        let slices_disc_id = expanded[1].1.discovery_id;
+        let connected_slices = connect(
+            &state,
+            ConnectRequest {
+                discovery_id: slices_disc_id,
+                reference: Some("main".to_string()),
+                workspace_tables: vec![WorkspaceTableRef {
+                    name: "multimodal_media".to_string(),
+                    discovery_id: Some(media_disc_id),
+                    reference: Some("main".to_string()),
+                    source_connection_id: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+        let conn = connected(&state, connected_slices.connection_id).unwrap();
+        let df = namespace::prepare(
+            &conn,
+            "SELECT d.media_id FROM dataset d JOIN multimodal_media m ON d.media_id = m.media_id ORDER BY d.media_id",
+            16,
+        )
+        .await
+        .unwrap();
+        let batches = df.collect().await.unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2);
+    }
+
+    #[test]
+    fn derives_unique_valid_sql_aliases() {
+        let mut used = HashSet::new();
+        assert_eq!(
+            derive_table_alias("s3://b/pack/sample_slices.lance", &mut used),
+            "sample_slices"
+        );
+        assert_eq!(
+            derive_table_alias("s3://b/pack2/sample_slices", &mut used),
+            "sample_slices_2"
+        );
+        assert_eq!(
+            derive_table_alias("s3://b/dataset.lance", &mut used),
+            "dataset_table"
+        );
+        assert_eq!(
+            derive_table_alias("s3://b/2026-My-Table/", &mut used),
+            "t_2026_my_table"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolves_checked_in_sample_pack_fixture() {
+        let pack_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/sample_pack");
+        let pack_uri = pack_root.to_string_lossy().into_owned();
+        let state = AppState::new();
+        let resolved = resolve(
+            &state,
+            ResolveRequest {
+                uris: vec![pack_uri.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.expanded_folders, vec![pack_uri]);
+        let names: Vec<_> = resolved
+            .datasets
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "annotations_and_scores",
+                "multimodal_media",
+                "pretrain_lineage",
+                "sample_slices",
+            ]
+        );
+
+        let slices = resolved
+            .datasets
+            .iter()
+            .find(|entry| entry.name == "sample_slices")
+            .unwrap();
+        let workspace_tables: Vec<_> = resolved
+            .datasets
+            .iter()
+            .map(|entry| WorkspaceTableRef {
+                name: entry.name.clone(),
+                discovery_id: Some(entry.catalog.discovery_id),
+                reference: Some("main".to_string()),
+                source_connection_id: None,
+            })
+            .collect();
+        let response = connect(
+            &state,
+            ConnectRequest {
+                discovery_id: slices.catalog.discovery_id,
+                reference: Some("main".to_string()),
+                workspace_tables,
+            },
+        )
+        .await
+        .unwrap();
+        let conn = connected(&state, response.connection_id).unwrap();
+        let df = namespace::prepare(
+            &conn,
+            "SELECT s.canonical_id, l.source_name, a.quality_score \
+             FROM sample_slices s \
+             JOIN pretrain_lineage l ON s.part_id = l.part_id \
+             JOIN annotations_and_scores a ON a.slice_ref = s.canonical_id \
+             ORDER BY s.canonical_id",
+            16,
+        )
+        .await
+        .unwrap();
+        let batches = df.collect().await.unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 5);
     }
 }

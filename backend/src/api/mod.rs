@@ -10,7 +10,7 @@ mod schema;
 mod state;
 mod validation;
 
-pub(crate) use dataset::{connect_dataset, dataset_info, discover_dataset};
+pub(crate) use dataset::{connect_dataset, dataset_info, discover_dataset, resolve_datasets};
 pub(crate) use files::{file_preview, files, transaction};
 pub(crate) use health::health;
 pub(crate) use media::media;

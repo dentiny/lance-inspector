@@ -34,6 +34,7 @@ use super::{
 #[derive(Clone)]
 pub(super) struct Source {
     uri: String,
+    pinned_dataset: Option<Arc<lance::Dataset>>,
     info: TableInfo,
 }
 
@@ -49,7 +50,7 @@ impl std::fmt::Debug for Source {
 pub(super) type SessionTables = Arc<RwLock<BTreeMap<String, Source>>>;
 
 #[derive(Clone, Debug, Serialize)]
-struct TableInfo {
+pub(super) struct TableInfo {
     name: String,
     uri: String,
     validated_version: u64,
@@ -59,7 +60,11 @@ struct TableInfo {
 #[derive(Deserialize)]
 struct AttachRequest {
     name: String,
+    #[serde(default)]
     uri: String,
+    /// Optional already-connected sibling dataset in the workspace.
+    #[serde(default)]
+    source_connection_id: Option<Uuid>,
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -90,14 +95,43 @@ async fn attach(
 ) -> Result<Json<TableInfo>, ApiError> {
     let connection = connected(&state, query.connection_id)?;
     validate_name(&request.name).map_err(invalid)?;
+
+    if let Some(source_connection_id) = request.source_connection_id {
+        let sibling = connected(&state, source_connection_id)?;
+        let info = register_pinned_source(
+            &connection.sql_tables,
+            request.name,
+            sibling.info.uri.clone(),
+            sibling.dataset,
+        )
+        .await
+        .map_err(invalid)?;
+        return Ok(Json(info));
+    }
+
     if request.uri.trim().is_empty() {
         return Err(invalid("Dataset location cannot be empty"));
     }
     let uri = request.uri.trim().to_string();
     let dataset = Dataset::open(&uri).await.map_err(invalid)?;
-    let info = TableInfo {
-        name: request.name.clone(),
-        uri: request.uri.trim().to_string(),
+    let info = table_info(request.name, uri.clone(), &dataset);
+    insert_source(
+        &connection.sql_tables,
+        Source {
+            uri,
+            pinned_dataset: None,
+            info: info.clone(),
+        },
+    )
+    .await
+    .map_err(invalid)?;
+    Ok(Json(info))
+}
+
+fn table_info(name: String, uri: String, dataset: &lance::Dataset) -> TableInfo {
+    TableInfo {
+        name,
+        uri,
         validated_version: dataset.version().version,
         columns: dataset
             .schema()
@@ -105,17 +139,27 @@ async fn attach(
             .iter()
             .map(|field| field.name.clone())
             .collect(),
-    };
+    }
+}
+
+pub(super) async fn register_pinned_source(
+    tables: &SessionTables,
+    name: String,
+    uri: String,
+    dataset: Arc<lance::Dataset>,
+) -> Result<TableInfo> {
+    validate_name(&name)?;
+    let info = table_info(name, uri.clone(), &dataset);
     insert_source(
-        &connection.sql_tables,
+        tables,
         Source {
             uri,
+            pinned_dataset: Some(dataset),
             info: info.clone(),
         },
     )
-    .await
-    .map_err(invalid)?;
-    Ok(Json(info))
+    .await?;
+    Ok(info)
 }
 
 async fn insert_source(tables: &SessionTables, source: Source) -> Result<()> {
@@ -178,6 +222,7 @@ impl LanceNamespace for QueryNamespace {
 #[derive(Debug)]
 struct QuerySchema {
     inner: LanceSchemaProvider,
+    namespace: Arc<QueryNamespace>,
     tables: BTreeMap<String, OnceCell<Arc<dyn TableProvider>>>,
     selected: Arc<dyn TableProvider>,
 }
@@ -204,6 +249,14 @@ impl SchemaProvider for QuerySchema {
         };
         let provider = slot
             .get_or_try_init(|| async {
+                let source = &self.namespace.sources[name];
+                if let Some(dataset) = &source.pinned_dataset {
+                    return Ok(Arc::new(
+                        LanceTableProvider::new(dataset.clone(), false, false).with_blob_handling(
+                            lance_core::datatypes::BlobHandling::BlobsDescriptions,
+                        ),
+                    ) as Arc<dyn TableProvider>);
+                }
                 self.inner.table(name).await?.ok_or_else(|| {
                     datafusion::common::DataFusionError::Plan(format!("Unknown table {name}"))
                 })
@@ -230,6 +283,7 @@ pub(super) async fn prepare(
     let namespace_client: Arc<dyn LanceNamespace> = namespace.clone();
     let schema = Arc::new(QuerySchema {
         inner: LanceSchemaProvider::try_new(NamespaceLevel::from_root(namespace_client)).await?,
+        namespace,
         tables,
         selected: Arc::new(LanceTableProvider::new(
             connection.dataset.clone(),
@@ -263,6 +317,7 @@ pub(super) async fn attach_test(
         &connection.sql_tables,
         Source {
             uri: dataset.uri().to_string(),
+            pinned_dataset: None,
             info: TableInfo {
                 name: name.into(),
                 uri: dataset.uri().to_string(),
@@ -283,6 +338,7 @@ mod tests {
         let tables = SessionTables::default();
         let source = |name: String| Source {
             uri: "unused".into(),
+            pinned_dataset: None,
             info: TableInfo {
                 name,
                 uri: "unused".into(),
@@ -341,6 +397,7 @@ mod tests {
                 Json(AttachRequest {
                     name: name.into(),
                     uri,
+                    source_connection_id: None,
                 }),
             )
         };

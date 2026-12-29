@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { ConnectedDataset, ResolveResponse, WorkspaceTableRef } from './types'
 
 export const connectedUrl = (path: string, connectionId: string) => {
   const separator = path.includes('?') ? '&' : '?'
@@ -31,6 +32,49 @@ export async function requestJson<T>(input: RequestInfo | URL, init?: RequestIni
   const response = await fetch(input, init)
   await requireOk(response)
   return response.json() as Promise<T>
+}
+
+export const postJson = <T,>(url: string, body: unknown, signal?: AbortSignal) => (
+  requestJson<T>(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  })
+)
+
+export const resolveDatasets = (uris: string[], signal?: AbortSignal) => (
+  postJson<ResolveResponse>('/api/dataset/resolve', { uris }, signal)
+)
+
+export const connectReference = (
+  discoveryId: string,
+  reference: string,
+  signal?: AbortSignal,
+  workspaceTables?: WorkspaceTableRef[],
+) => postJson<ConnectedDataset>('/api/dataset/connect', {
+  discovery_id: discoveryId,
+  reference,
+  ...(workspaceTables && workspaceTables.length > 0 ? { workspace_tables: workspaceTables } : {}),
+}, signal)
+
+export const attachWorkspaceTable = (
+  connectionId: string,
+  name: string,
+  sourceConnectionId: string,
+) => postJson<unknown>(connectedUrl('/api/sql/tables', connectionId), {
+  name,
+  source_connection_id: sourceConnectionId,
+})
+
+export const detachWorkspaceTable = async (
+  connectionId: string,
+  name: string,
+) => {
+  await requireOk(await fetch(
+    connectedUrl(`/api/sql/tables/${encodeURIComponent(name)}`, connectionId),
+    { method: 'DELETE' },
+  ))
 }
 
 export function useJsonResource<T>(url: string) {

@@ -17,8 +17,21 @@ const cancelSqlCursor = (cursorId: string | undefined, connectionId: string) => 
   }).catch(() => undefined)
 }
 
-function SqlQueryView({ connectionId, datasetKey }: { connectionId: string; datasetKey: string }) {
-  const [sql, setSql] = useState(DEFAULT_SQL)
+function SqlQueryView({
+  connectionId,
+  datasetKey,
+  initialSql,
+  sqlTablesKey,
+  onApply,
+}: {
+  connectionId: string
+  datasetKey: string
+  initialSql?: string
+  sqlTablesKey?: string
+  onApply?: (sql: string) => void
+}) {
+  const initialStatement = useRef(initialSql?.trim() || DEFAULT_SQL).current
+  const [sql, setSql] = useState(initialStatement)
   const [data, setData] = useState<TableData>()
   const [error, setError] = useState('')
   const [streaming, setStreaming] = useState(false)
@@ -28,7 +41,7 @@ function SqlQueryView({ connectionId, datasetKey }: { connectionId: string; data
   const [rerunRequired, setRerunRequired] = useState(false)
   const request = useRef<AbortController | undefined>(undefined)
   const cursor = useRef<string | undefined>(undefined)
-  const appliedSql = useRef(DEFAULT_SQL)
+  const appliedSql = useRef(initialStatement)
   const nextSequence = useRef(0)
   const generation = useRef(0)
   const loading = useRef(false)
@@ -123,13 +136,13 @@ function SqlQueryView({ connectionId, datasetKey }: { connectionId: string; data
   }, [data, hasMore, loadPage, rerunRequired, retryRequired, streaming])
 
   useEffect(() => {
-    void execute(DEFAULT_SQL)
+    void execute(initialStatement)
     return () => {
       generation.current += 1
       request.current?.abort()
       cancelSqlCursor(cursor.current, connectionId)
     }
-  }, [connectionId, execute])
+  }, [connectionId, execute, initialStatement])
 
   useEffect(() => {
     const element = loadMoreSentinel.current
@@ -148,7 +161,10 @@ function SqlQueryView({ connectionId, datasetKey }: { connectionId: string; data
   const submit = (event: React.FormEvent) => {
     event.preventDefault()
     const statement = sql.trim()
-    if (statement) void execute(statement)
+    if (statement) {
+      onApply?.(statement)
+      void execute(statement)
+    }
   }
 
   return (
@@ -158,7 +174,7 @@ function SqlQueryView({ connectionId, datasetKey }: { connectionId: string; data
           <div><span className="eyebrow">DataFusion · read only</span><h2>SQL query</h2></div>
           <code>table: dataset</code>
         </div>
-        <SqlTables key={connectionId} connectionId={connectionId} />
+        <SqlTables key={sqlTablesKey ?? connectionId} connectionId={connectionId} />
         <form onSubmit={submit}>
           <textarea
             value={sql}
@@ -230,10 +246,18 @@ export function DatasetQueryView({
   info,
   mode,
   connectionId,
+  sql,
+  sqlRunKey,
+  sqlTablesKey,
+  onApply,
 }: {
   info: DatasetInfo
   mode: 'infra' | 'user'
   connectionId: string
+  sql?: string
+  sqlRunKey?: number
+  sqlTablesKey?: string
+  onApply?: (sql: string) => void
 }) {
   return (
     <div className="page wide-page user-data-page">
@@ -243,7 +267,14 @@ export function DatasetQueryView({
         subtitle={info.uri}
         badge={<span className="count-badge">{info.rows.toLocaleString()} rows · {info.branch} v{info.version}</span>}
       />
-      <SqlQueryView connectionId={connectionId} datasetKey={info.uri} />
+      <SqlQueryView
+        key={`${connectionId}:${sqlRunKey ?? 0}`}
+        connectionId={connectionId}
+        datasetKey={info.uri}
+        initialSql={sql}
+        sqlTablesKey={sqlTablesKey}
+        onApply={onApply}
+      />
       <DatasetStructure info={info} />
     </div>
   )

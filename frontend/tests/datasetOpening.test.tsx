@@ -25,6 +25,18 @@ test('listing is lazy, recoverable, and isolated from a replacement connection',
   let connections = 0
   globalThis.fetch = async (input, init) => {
     const url = String(input)
+    if (url === '/api/dataset/resolve') return Response.json({
+      expanded_folders: [],
+      datasets: [{
+        name: 'opening',
+        uri: 'memory://opening',
+        catalog: {
+          discovery_id: 'root', uri: 'memory://opening', tags: [],
+          branches: [{ name: 'main', parent_branch: null, parent_version: null,
+            versions: [{ version: 1, total_rows: 0, tags: [] }] }],
+        },
+      }],
+    })
     if (url === '/api/dataset/references') return Response.json({
       discovery_id: 'root', uri: 'memory://opening', tags: [],
       branches: [{ name: 'main', parent_branch: null, parent_version: null,
