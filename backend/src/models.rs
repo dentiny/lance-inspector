@@ -106,6 +106,19 @@ pub struct ReferenceCatalog {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ResolveResponse {
+    pub datasets: Vec<ResolvedDatasetEntry>,
+    pub expanded_folders: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResolvedDatasetEntry {
+    pub name: String,
+    pub uri: String,
+    pub catalog: ReferenceCatalog,
+}
+
+#[derive(Debug, Serialize)]
 pub struct BranchHistory {
     pub name: String,
     pub parent_branch: Option<String>,
